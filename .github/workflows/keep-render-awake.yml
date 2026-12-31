@@ -7,10 +7,74 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: keep-render-awake
+  cancel-in-progress: false
+
 jobs:
   ping-health:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Ping Render health endpoint
-        run: curl -fsS --max-time 60 "https://open-workers.onrender.com/api/health"
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL="https://open-workers.onrender.com/api/health"
+          MAX_ATTEMPTS=2
+          RETRY_DELAY=15
+
+          headers="$(mktemp)"
+          body="$(mktemp)"
+          trap 'rm -f "$headers" "$body"' EXIT
+
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            : > "$headers"
+            : > "$body"
+
+            http_code="$(curl -sS -D "$headers" -o "$body" -w "%{http_code}" --max-time 60 -A "open-workers-healthcheck/1.0" "$URL")" || http_code="000"
+            render_routing="$(grep -i '^x-render-routing:' "$headers" | head -n 1 | tr -d '\r' || true)"
+            cf_mitigated="$(grep -i '^cf-mitigated:' "$headers" | head -n 1 | tr -d '\r' || true)"
+            retry_after="$(grep -i '^retry-after:' "$headers" | head -n 1 | tr -d '\r' || true)"
+            content_type="$(grep -i '^content-type:' "$headers" | head -n 1 | tr -d '\r' || true)"
+
+            echo "Attempt $attempt/$MAX_ATTEMPTS -> HTTP $http_code"
+            if [ -n "$content_type" ]; then echo "  $content_type"; fi
+            if [ -n "$render_routing" ]; then echo "  $render_routing"; fi
+            if [ -n "$cf_mitigated" ]; then echo "  $cf_mitigated"; fi
+            if [ -n "$retry_after" ]; then echo "  $retry_after"; fi
+
+            if [ "$http_code" = "200" ]; then
+              echo "Health endpoint responded with 200 OK."
+              exit 0
+            fi
+
+            if [ "$http_code" = "429" ]; then
+              if [ -n "$cf_mitigated" ]; then
+                echo "::error::Cloudflare returned a security challenge (HTTP 429). Check Render/Cloudflare settings; not retrying."
+              elif echo "$render_routing" | grep -qi 'hibernate-rate-limited'; then
+                echo "::error::Render edge returned HTTP 429 (x-render-routing: hibernate-rate-limited). Check Render service status, hibernation throttling, or usage; not retrying."
+              else
+                echo "::error::Health endpoint returned HTTP 429 Too Many Requests. Not retrying to avoid worsening rate limits."
+              fi
+              exit 1
+            fi
+
+            case "$http_code" in
+              000|502|503|504)
+                if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+                  echo "Transient upstream status ($http_code); waiting ${RETRY_DELAY}s before one retry..."
+                  sleep "$RETRY_DELAY"
+                  continue
+                fi
+                ;;
+            esac
+
+            echo "::error::Health endpoint check failed with HTTP $http_code."
+            if [ -s "$body" ]; then
+              echo "Response snippet:"
+              head -c 500 "$body"
+              echo ""
+            fi
+            exit 1
+          done
