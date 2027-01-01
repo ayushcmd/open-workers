@@ -1,8 +1,10 @@
 name: Keep Render Server Awake
 
 on:
-  schedule:
-    - cron: '*/10 * * * *'
+  # Scheduled pings paused: Render edge is returning HTTP 429 (x-render-routing: hibernate-rate-limited).
+  # Re-enable after resolving the Render rate limit or upgrading off the free tier.
+  # schedule:
+  #   - cron: '*/10 * * * *'
   workflow_dispatch:
 
 permissions: {}
